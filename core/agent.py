@@ -1,0 +1,302 @@
+"""
+Agent 核心引擎 — ReAct 思考-行动循环（A负责，整个框架的核心）。
+
+这是整个 AI Agent 框架的大脑，负责：
+1. 维护 ReAct 循环：Thought → Action → Observation → ... → Final Answer
+2. 调用 LLM、解析输出、执行工具、整合结果
+3. 异常处理与重试
+4. 循环终止条件判断
+
+整个决策闭环流程:
+
+  ┌─────────────────────────────────────────────┐
+  │                                             │
+  │  用户输入 ──→ LLM 推理 ──→ 解析输出         │
+  │                ↑              ↓             │
+  │                │      ┌── Action? ──→ 执行工具
+  │                │      │                    ↓
+  │                │      └── Final Answer?   工具结果
+  │                │              ↓             │
+  │                ←──── 追加到 messages ────────┘
+  │                           ↓
+  │                      返回给用户
+  └─────────────────────────────────────────────┘
+"""
+
+import json
+import re
+from typing import Any, Dict, List, Optional, Tuple
+from config import config
+from core.llm_client import LLMClient
+from core.tool_manager import ToolManager
+from prompts.react_prompt import build_system_prompt
+
+
+class Agent:
+    """
+    AI Agent — 基于 ReAct 范式的智能代理。
+
+    使用方式:
+        agent = Agent(llm_client, tool_manager)
+        agent.register_tool(calculator)
+        agent.register_tool(weather)
+        result = agent.run("帮我查北京天气并算一下体感温度")
+    """
+
+    def __init__(
+        self,
+        llm_client: LLMClient,
+        tool_manager: ToolManager,
+        max_loops: Optional[int] = None,
+        verbose: Optional[bool] = None,
+    ):
+        self.llm = llm_client
+        self.tools = tool_manager
+        self.max_loops = max_loops or config.MAX_LOOPS
+        self.verbose = verbose if verbose is not None else config.VERBOSE
+
+        # 对话历史 — 运行时维护（B 负责，A 在核心循环中集成）
+        self.messages: List[Dict[str, str]] = []
+
+    # ============ 工具注册（委托给 ToolManager） ============
+
+    def register_tool(self, tool) -> None:
+        """注册一个工具到 Agent"""
+        self.tools.register(tool)
+
+    # ============ 主循环 ============
+
+    def run(self, user_input: str) -> str:
+        """
+        运行 ReAct 循环，处理用户输入。
+
+        Args:
+            user_input: 用户的自然语言指令
+
+        Returns:
+            Agent 的最终回复
+        """
+        # 初始化本轮对话
+        self._init_conversation(user_input)
+
+        if self.verbose:
+            print(f"\n{'='*60}")
+            print(f"🚀 Agent 启动")
+            print(f"📝 用户输入: {user_input}")
+            print(f"🔧 可用工具: {', '.join(self.tools.list_tools())}")
+            print(f"🔄 最大循环次数: {self.max_loops}")
+            print(f"{'='*60}")
+
+        # ReAct 主循环
+        for loop_idx in range(1, self.max_loops + 1):
+            if self.verbose:
+                print(f"\n--- 第 {loop_idx}/{self.max_loops} 轮 ---")
+
+            # Step 1: 调用 LLM
+            llm_output = self._safe_llm_call()
+            if llm_output is None:
+                return self._fallback_response("LLM 调用失败")
+
+            if self.verbose:
+                print(f"🤖 LLM 输出:\n{llm_output}\n")
+
+            # Step 2: 解析 LLM 输出
+            parsed = self._parse_output(llm_output)
+
+            # Step 3: 根据解析结果分支处理
+            if parsed["type"] == "action":
+                # 3a. 有工具调用 → 执行工具 → 追加观察结果 → 继续循环
+                if self.verbose:
+                    print(f"🔧 调用工具: {parsed['tool_name']}")
+                    print(f"📋 参数: {json.dumps(parsed['tool_args'], ensure_ascii=False)}")
+
+                tool_result = self.tools.execute(parsed["tool_name"], parsed["tool_args"])
+
+                if self.verbose:
+                    result_preview = tool_result[:200] + "..." if len(tool_result) > 200 else tool_result
+                    print(f"📤 工具返回:\n{result_preview}")
+
+                # 追加工具结果到对话
+                self.messages.append({
+                    "role": "user",
+                    "content": f"Observation: {tool_result}"
+                })
+
+            elif parsed["type"] == "final_answer":
+                # 3b. 最终回答 → 返回给用户
+                if self.verbose:
+                    print(f"✅ 任务完成（共 {loop_idx} 轮）")
+
+                # 追加到历史
+                self.messages.append({
+                    "role": "assistant",
+                    "content": parsed["content"]
+                })
+
+                return parsed["content"]
+
+            else:
+                # 3c. 解析失败 → 提示 LLM 修正格式
+                if self.verbose:
+                    print("⚠️ 无法解析 LLM 输出，提示修正...")
+
+                self.messages.append({
+                    "role": "user",
+                    "content": (
+                        "你的输出格式不正确。请严格按照以下格式之一输出:\n"
+                        "1. 如果需要调用工具: Thought: ...\nAction: ```json\n{...}\n```\n"
+                        "2. 如果可以回答: Thought: ...\nFinal Answer: ...\n"
+                        "请重新输出。"
+                    )
+                })
+
+        # 达到最大循环数 → 强制 LLM 总结
+        if self.verbose:
+            print(f"⚠️ 达到最大循环数 {self.max_loops}，强制总结...")
+
+        return self._force_final_answer()
+
+    # ============ 对话初始化 ============
+
+    def _init_conversation(self, user_input: str):
+        """初始化本轮对话的 messages 列表"""
+        tool_schemas = self.tools.get_tool_schemas()
+        system_prompt = build_system_prompt(tool_schemas)
+
+        self.messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_input},
+        ]
+
+    # ============ LLM 调用与异常处理 ============
+
+    def _safe_llm_call(self) -> Optional[str]:
+        """
+        安全调用 LLM，包装异常处理。
+
+        Returns:
+            LLM 输出文本，失败返回 None
+        """
+        try:
+            return self.llm.chat(self.messages)
+        except RuntimeError as e:
+            if self.verbose:
+                print(f"❌ LLM 调用错误: {e}")
+            return None
+
+    # ============ 输出解析 ============
+    # 注意: Action 解析器属于 B 的负责范围。
+    # 这里 Agent 核心循环需要用到解析结果，所以 A 先实现一版简单解析器，
+    # B 可以后续替换为更健壮的实现（如正则 + JSON Schema 校验）。
+    # 接口约定: _parse_output(text) → {"type": "action"|"final_answer"|"unknown", ...}
+
+    def _parse_output(self, text: str) -> Dict[str, Any]:
+        """
+        解析 LLM 输出，识别 Thought / Action / Final Answer。
+
+        B 负责完善此解析器，需要处理:
+        - 正常的 Thought + Action 格式
+        - Thought + Final Answer 格式
+        - 各种边缘情况（JSON 格式错误、多行 Action、中英文混排等）
+        """
+        if not text:
+            return {"type": "unknown"}
+
+        # 1. 检查是否有 Action（工具调用）
+        action_match = self._extract_action(text)
+        if action_match:
+            return {
+                "type": "action",
+                "tool_name": action_match[0],
+                "tool_args": action_match[1],
+                "raw": text,
+            }
+
+        # 2. 检查是否有 Final Answer
+        final_match = re.search(
+            r'Final\s*Answer\s*[:：]\s*([\s\S]*)',
+            text,
+            re.IGNORECASE,
+        )
+        if final_match:
+            return {
+                "type": "final_answer",
+                "content": final_match.group(1).strip(),
+                "raw": text,
+            }
+
+        # 3. 如果两者都没有，但有 Thought，可能是 LLM 还没说完
+        if re.search(r'Thought\s*[:：]', text, re.IGNORECASE):
+            return {"type": "unknown", "reason": "只有 Thought，缺少 Action 或 Final Answer"}
+
+        # 4. 完全没有格式 → 当成回答返回
+        return {
+            "type": "final_answer",
+            "content": text.strip(),
+            "raw": text,
+        }
+
+    def _extract_action(self, text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """
+        从 LLM 输出中提取 Action JSON。
+
+        B 负责完善，需要处理:
+        - JSON 被包裹在 ```json ... ``` 代码块中
+        - JSON 被包裹在 ``` ... ``` 中
+        - 纯 JSON 行
+        - JSON 格式错误时的容错处理
+        """
+        # 尝试匹配 JSON 代码块
+        json_patterns = [
+            r'```json\s*\n?(\{.*?\})\s*```',   # ```json { ... } ```
+            r'```\s*\n?(\{.*?\})\s*```',         # ``` { ... } ```
+            r'Action\s*[:：].*?(\{[^}]+\})',      # Action: { ... }
+        ]
+
+        for pattern in json_patterns:
+            m = re.search(pattern, text, re.DOTALL)
+            if m:
+                try:
+                    data = json.loads(m.group(1))
+                    name = data.get("name", "")
+                    args = data.get("args", {})
+                    if name:
+                        return (name, args)
+                except json.JSONDecodeError:
+                    continue
+
+        return None
+
+    # ============ 终止处理 ============
+
+    def _force_final_answer(self) -> str:
+        """超过最大循环数时，强制 LLM 给出最终回答"""
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "你已经进行了多轮工具调用。现在请基于已有的信息，"
+                "直接给出 Final Answer，不要再调用工具。"
+            )
+        })
+        try:
+            output = self.llm.chat(self.messages)
+            parsed = self._parse_output(output)
+            if parsed["type"] == "final_answer":
+                return parsed["content"]
+            return output
+        except Exception:
+            return self._fallback_response("达到最大循环次数且 LLM 无法总结")
+
+    def _fallback_response(self, reason: str) -> str:
+        """兜底回复"""
+        return f"抱歉，处理您的请求时遇到问题（{reason}）。请稍后重试或简化您的问题。"
+
+    # ============ 调试接口 ============
+
+    def get_conversation_history(self) -> List[Dict[str, str]]:
+        """获取当前对话历史（供调试和实验报告截图用）"""
+        return self.messages
+
+    def get_tool_call_log(self) -> List[Dict[str, Any]]:
+        """获取工具调用日志"""
+        return self.tools.get_call_log()
