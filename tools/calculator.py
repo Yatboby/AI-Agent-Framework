@@ -6,7 +6,7 @@
 import math
 from .base import Tool
 
-from typing import Dict, Any
+
 class CalculatorTool(Tool):
     """安全地执行数学表达式计算"""
 

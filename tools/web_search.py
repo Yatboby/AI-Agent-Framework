@@ -1,37 +1,40 @@
 """
-网页搜索工具 — 模拟搜索引擎查询。
-演示 Agent 获取外部信息的能力。
+网页搜索工具 — 调用 Wikipedia API 进行真实搜索。
+需要代理访问（zh.wikipedia.org 国内被墙）。
 """
 
 from typing import Any, Dict, List
 from .base import Tool
 
+import urllib.request
+import urllib.parse
+import urllib.error
+import json
+import time
+import os
+
+
+def html_to_text(html: str) -> str:
+    """去除 HTML 标签，保留纯文本"""
+    import re
+    text = re.sub(r"<[^>]+>", "", html)
+    text = re.sub(r"&\w+;", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
 
 class WebSearchTool(Tool):
-    """模拟搜索引擎查询"""
+    """
+    维基百科搜索工具。
 
-    # 模拟搜索结果数据库
-    _knowledge_base: Dict[str, List[str]] = {
-        "python": [
-            "Python 3.13 发布，性能提升显著，新增多项语言特性",
-            "Python 在 AI/ML 领域持续领跑，PyTorch 和 TensorFlow 是最热门框架",
-            "Python 之父 Guido van Rossum 谈语言未来发展方向",
-        ],
-        "人工智能": [
-            "2024年AI Agent成为行业热点，多家科技巨头布局智能体赛道",
-            "大语言模型(LLM)正在改变人机交互方式，ReAct范式成为Agent主流架构",
-            "OpenAI发布GPT-5，推理能力大幅提升，支持多模态输入输出",
-        ],
-        "天气": [
-            "中央气象台发布全国天气预报，南方多地持续高温",
-            "台风'海燕'预计明天在广东沿海登陆，请做好防范",
-        ],
-        "default": [
-            "找到 3 条相关结果",
-            "(模拟搜索) 该主题暂无详细数据，建议优化搜索词",
-            "搜索完成，共找到有限信息",
-        ],
-    }
+    工作流程：
+    1. 调用 opensearch 搜索词条
+    2. 用 action=query 获取文章第一段（保留括号内日期等关键信息）
+    3. 格式化返回
+    """
+
+    API_URL = "https://zh.wikipedia.org/w/api.php"
+    MAX_RETRIES = 2
 
     @property
     def name(self) -> str:
@@ -40,9 +43,11 @@ class WebSearchTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "在互联网上搜索信息。输入关键词，返回相关搜索结果摘要。"
-            "适用于获取实时信息、百科知识等。"
-            "参数 query 为搜索关键词。"
+            "在维基百科上搜索词条，获取百科知识的详细摘要。"
+            "重要：query 必须是单个简短的词条名称（如 '爱因斯坦'、'Python'），"
+            "绝对不要使用带空格的多词组合或完整问句。"
+            "例如：想查爱因斯坦出生日期，搜 '爱因斯坦' 然后从摘要中读，"
+            "而不是搜 '爱因斯坦 出生日期'（这样搜不到结果）。"
         )
 
     @property
@@ -52,24 +57,113 @@ class WebSearchTool(Tool):
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "搜索关键词，如 'Python 最新版本' 或 '北京天气'",
+                    "description": "搜索关键词（短词条名），如 '人工智能'、'Python'、'爱因斯坦'",
                 }
             },
             "required": ["query"],
         }
 
     def execute(self, query: str = "", **kwargs) -> str:
-        # 关键词匹配
-        results = []
-        for key, vals in self._knowledge_base.items():
-            if key != "default" and key in query.lower():
-                results.extend(vals)
+        try:
+            titles, _, urls = self._retry(lambda: self._search(query))
 
-        if not results:
-            results = self._knowledge_base["default"]
+            if not titles:
+                return f"未在维基百科找到与 '{query}' 相关的词条。请尝试用更简短的关键词。"
 
-        output = f"搜索结果 (关键词: '{query}'):\n"
-        for i, r in enumerate(results, 1):
-            output += f"  {i}. {r}\n"
-        output += "\n(提示: 以上为模拟搜索结果，实际应用可接入真实搜索API)"
-        return output
+            title = titles[0]
+            summary = self._retry(lambda: self._get_summary(title))
+            wiki_url = urls[0] if urls else f"https://zh.wikipedia.org/wiki/{urllib.parse.quote(title)}"
+
+            return self._format(query, title, summary, wiki_url, titles[1:])
+
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                return "维基百科请求太频繁，请等几秒再试。"
+            return f"维基百科 HTTP {e.code}，请稍后重试。"
+        except urllib.error.URLError as e:
+            return f"维基百科连接失败（{e.reason}）。请检查代理是否开启。"
+        except Exception as e:
+            return f"维基百科出错: {str(e)[:150]}"
+
+    def _retry(self, fn):
+        last_err = None
+        for attempt in range(self.MAX_RETRIES + 1):
+            try:
+                return fn()
+            except (urllib.error.URLError, urllib.error.HTTPError) as e:
+                last_err = e
+                if attempt < self.MAX_RETRIES:
+                    time.sleep(1.5)
+        raise last_err
+
+    def _api_get(self, params: dict) -> dict:
+        """发送 GET 请求到 Wikipedia API（走代理）"""
+        url = self.API_URL + "?" + urllib.parse.urlencode(params)
+        proxy = os.getenv("WIKI_PROXY", "")
+        handlers = []
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(url, headers={"User-Agent": "AI-Agent-Framework/1.0"})
+        with opener.open(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _search(self, query: str) -> tuple:
+        """搜索词条，返回 (titles, descriptions, urls)"""
+        data = self._api_get({
+            "action": "opensearch", "search": query,
+            "limit": "5", "namespace": "0", "format": "json",
+        })
+        return (
+            data[1] if len(data) > 1 else [],
+            data[2] if len(data) > 2 else [],
+            data[3] if len(data) > 3 else [],
+        )
+
+    def _get_summary(self, title: str) -> str:
+        """
+        组合两种 API 获取最佳摘要：
+        1. page/summary → 解析重定向，拿到真实标题
+        2. action=query → 用真实标题取完整正文（保留括号内日期）
+        """
+        proxy = os.getenv("WIKI_PROXY", "")
+        handlers = [urllib.request.ProxyHandler({"https": proxy})] if proxy else []
+        opener = urllib.request.build_opener(*handlers)
+
+        # Step 1: page/summary → 获取重定向后的真实标题
+        real_title = title
+        try:
+            url = f"https://zh.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(title)}"
+            req = urllib.request.Request(url, headers={"User-Agent": "AI-Agent-Framework/1.0"})
+            with opener.open(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                real_title = data.get("title", title)
+        except Exception:
+            pass
+
+        # Step 2: action=query 用真实标题取完整正文（保留括号内日期）
+        try:
+            data = self._api_get({
+                "action": "query", "titles": real_title,
+                "prop": "extracts", "exintro": "1",
+                "explaintext": "1", "format": "json",
+            })
+            pages = data.get("query", {}).get("pages", {})
+            for page in pages.values():
+                text = page.get("extract", "")
+                if text:
+                    return text[:800] + "..." if len(text) > 800 else text
+        except Exception:
+            pass
+
+        return ""
+
+    def _format(self, query, title, summary, url, related):
+        lines = [f"搜索结果 (关键词: '{query}')\n"]
+        lines.append(f"【{title}】")
+        lines.append(f"摘要: {summary}")
+        lines.append(f"链接: {url}")
+        if related:
+            lines.append(f"\n相关词条: {', '.join(related[:4])}")
+        lines.append("\n(数据来源: 维基百科 zh.wikipedia.org)")
+        return "\n".join(lines)
