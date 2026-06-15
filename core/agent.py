@@ -158,6 +158,72 @@ class Agent:
             print(f"⚠️ 达到最大循环数 {self.max_loops}，强制总结...")
 
         return self._force_final_answer()
+    def run_stream(self, user_input: str):
+        """
+        Streaming 版本的 run()。
+        与 run() 使用相同的 ReAct 循环，但在最终输出时流式 yield 文本。
+
+        在正常 ReAct 循环中：
+        - LLM 调用是同步的（需要完整输出才能决定下一步）
+        - 一旦得到 Final Answer，立即 yield 完整内容
+        
+        当达到 max_loops 时：
+        - 使用 chat_stream() 逐 token yield 最终生成的结果
+
+        Yields:
+            str: 逐步累积的响应文本
+        """
+        self._init_conversation(user_input)
+
+        for loop_idx in range(1, self.max_loops + 1):
+            llm_output = self._safe_llm_call()
+            if llm_output is None:
+                yield self._fallback_response("LLM 调用失败")
+                return
+
+            parsed = self._parse_output(llm_output)
+
+            if parsed["type"] == "action":
+                tool_result = self.tools.execute(parsed["tool_name"], parsed["tool_args"])
+                self.messages.append({
+                    "role": "user",
+                    "content": f"Observation: {tool_result}"
+                })
+
+            elif parsed["type"] == "final_answer":
+                self.messages.append({
+                    "role": "assistant",
+                    "content": parsed["content"]
+                })
+                # 模拟流式输出：逐块 yield 已有文本，让 UI 呈现逐步生成的效果
+                text = parsed["content"]
+                if not text:
+                    return
+                step = max(1, len(text) // 20)  # 至少分 20 块，最快 1 字符/块
+                pos = step
+                while pos < len(text):
+                    yield text[:pos]
+                    pos += step
+                yield text  # 最后 yield 完整文本
+                return
+
+            else:
+                self.messages.append({
+                    "role": "user",
+                    "content": (
+                        "你的输出格式不正确。请严格按照以下格式之一输出:\n"
+                        "1. 如果需要调用工具: Thought: ...\nAction: ```json\n{...}\n```\n"
+                        "2. 如果可以回答: Thought: ...\nFinal Answer: ...\n"
+                        "请重新输出。"
+                    )
+                })
+
+        # 达到 max_loops：使用 chat_stream() 流式生成最终总结
+        for partial in self._force_final_answer_stream():
+            yield partial
+
+
+
 
     # ============ 对话初始化 ============
 
@@ -354,7 +420,26 @@ class Agent:
                 return parsed["content"]
             return output
         except Exception:
-            return self._fallback_response("达到最大循环次数且 LLM 无法总结")
+            return self._fallback_response("\u8fbe\u5230\u6700\u5927\u5faa\u73af\u6b21\u6570\u4e14 LLM \u65e0\u6cd5\u603b\u7ed3")
+
+
+    def _force_final_answer_stream(self):
+        """\u6d41\u5f0f\u7248\u672c\u7684 _force_final_answer()\u3002\u4f7f\u7528 chat_stream() \u9010 token \u8f93\u51fa\u3002"""
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "\u4f60\u5df2\u7ecf\u8fdb\u884c\u4e86\u591a\u8f6e\u5de5\u5177\u8c03\u7528\u3002\u73b0\u5728\u8bf7\u57fa\u4e8e\u5df2\u6709\u7684\u4fe1\u606f\uff0c"
+                "\u76f4\u63a5\u7ed9\u51fa Final Answer\uff0c\u4e0d\u8981\u518d\u8c03\u7528\u5de5\u5177\u3002"
+            )
+        })
+        collected = ""
+        try:
+            for token in self.llm.chat_stream(self.messages):
+                collected += token
+                yield collected
+        except Exception:
+            yield self._fallback_response("\u8fbe\u5230\u6700\u5927\u5faa\u73af\u6b21\u6570\u4e14 LLM \u65e0\u6cd5\u603b\u7ed3")
+
 
     def _fallback_response(self, reason: str) -> str:
         """兜底回复"""

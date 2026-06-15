@@ -70,5 +70,5 @@ python main.py --base-url https://api.deepseek.com/v1 --model deepseek-chat
 | 角色 | 姓名 | 负责模块 |
 |------|------|----------|
 | A (组长) | 高孟尧 | 架构设计、核心循环、Prompt工程、LLM封装、工具调度、代码整合、答辩PPT |
-| B | — | 计算器/文件工具、Action解析器、对话历史管理 |
-| C | — | 搜索工具、Gradio界面、测试用例、实验报告、演示视频 |
+| B | 李思远 | 计算器/文件工具、Action解析器、对话历史管理 |
+| C | 应何晨 | 搜索工具、Gradio界面、测试用例、实验报告、演示视频 |

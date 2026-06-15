@@ -123,6 +123,62 @@ class LLMClient:
             f"LLM 调用失败（已重试 {self.max_retries} 次）: {last_error}"
         )
 
+    def chat_stream(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: Optional[float] = None,
+        model: Optional[str] = None,
+    ):
+        """
+        流式调用 LLM，逐 token yield 文本内容。
+
+        Args:
+            同 chat()
+
+        Yields:
+            每个 content delta 文本段
+
+        Raises:
+            RuntimeError: 所有重试都失败后抛出（无任何 token 产出时）
+        """
+        last_error = None
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                stream = self._client.chat.completions.create(
+                    model=model or self.model,
+                    messages=messages,
+                    temperature=temperature if temperature is not None else self.temperature,
+                    stream=True,
+                )
+                for chunk in stream:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        yield chunk.choices[0].delta.content
+                return  # 流式完成
+
+            except Exception as e:
+                last_error = e
+                error_type = type(e).__name__
+                error_msg = str(e)
+
+                retryable = self._is_retryable(e)
+
+                if attempt < self.max_retries and retryable:
+                    wait = self.retry_delay * (2 ** attempt)
+                    if config.VERBOSE:
+                        print(f"  [LLM] Stream error {error_type}: {error_msg[:100]}, "
+                              f"{wait:.1f}s 后重试 (第{attempt+1}次)...")
+                    time.sleep(wait)
+                else:
+                    if config.VERBOSE:
+                        print(f"  [LLM] Stream 调用失败 ({error_type}): {error_msg[:200]}")
+                    break
+
+        raise RuntimeError(
+            f"LLM stream 调用失败（已重试 {self.max_retries} 次）: {last_error}"
+        )
+
+
     def _is_retryable(self, error: Exception) -> bool:
         """判断错误是否可重试"""
         error_str = str(error).lower()

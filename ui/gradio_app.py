@@ -44,40 +44,45 @@ def create_agent(api_key, base_url, model, max_loops):
 
 
 def chat(message, history, api_key, base_url, model, max_loops):
-    """处理用户消息"""
+    """流式处理用户消息。每收到一个新 token 就 yield 更新 chatbot。"""
     if not message.strip():
-        return "", history
+        yield "", history
+        return
 
     agent, status = create_agent(api_key, base_url, model, max_loops)
     if agent is None:
         history.append({"role": "user", "content": message})
-        history.append({"role": "assistant", "content": f"⚠️ {status}"})
-        return "", history
+        history.append({"role": "assistant", "content": f"\u26a0\ufe0f {status}"})
+        yield "", history
+        return
 
-    # 显示用户消息
     history.append({"role": "user", "content": message})
+    history.append({"role": "assistant", "content": "\u23f3 思考中..."})
+    yield "", history
 
-    # 运行 Agent（捕获日志）
     try:
-        response = agent.run(message)
+        response = ""
+        for partial in agent.run_stream(message):
+            response = partial
+            history[-1] = {"role": "assistant", "content": response}
+            yield "", history
 
-        # 格式化输出：包含工具调用日志
+        # 流式完成后附加工具调用日志
         tool_log = agent.get_tool_call_log()
         if tool_log:
-            log_text = "\n\n### 🔍 工具调用详情\n"
-            for i, call in enumerate(tool_log[-5:], 1):  # 最多显示最近5次
-                status_icon = "✅" if call["success"] else "❌"
+            log_text = "\n\n### \U0001f50d 工具调用详情\n"
+            for i, call in enumerate(tool_log[-5:], 1):
+                status_icon = "\u2705" if call["success"] else "\u274c"
                 log_text += f"{status_icon} **{call['tool']}**\n"
                 log_text += f"   参数: `{call['args']}`\n"
                 log_text += f"   结果: {call['result'][:200]}\n\n"
             response = response + log_text
-
-        history.append({"role": "assistant", "content": response})
+            history[-1] = {"role": "assistant", "content": response}
+            yield "", history
 
     except Exception as e:
-        history.append({"role": "assistant", "content": f"❌ 运行出错: {str(e)}"})
-
-    return "", history
+        history[-1] = {"role": "assistant", "content": f"\u274c 运行出错: {str(e)}"}
+        yield "", history
 
 
 def clear_chat():
