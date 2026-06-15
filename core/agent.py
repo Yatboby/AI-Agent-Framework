@@ -140,10 +140,13 @@ class Agent:
                 if self.verbose:
                     print("⚠️ 无法解析 LLM 输出，提示修正...")
 
+                # 附带解析失败原因，帮助 LLM 自纠正
+                reason = parsed.get("reason", "输出格式不符合要求。")
                 self.messages.append({
                     "role": "user",
                     "content": (
-                        "你的输出格式不正确。请严格按照以下格式之一输出:\n"
+                        f"你的输出格式不正确: {reason}\n"
+                        "请严格按照以下格式之一输出:\n"
                         "1. 如果需要调用工具: Thought: ...\nAction: ```json\n{...}\n```\n"
                         "2. 如果可以回答: Thought: ...\nFinal Answer: ...\n"
                         "请重新输出。"
@@ -190,33 +193,29 @@ class Agent:
     # B 可以后续替换为更健壮的实现（如正则 + JSON Schema 校验）。
     # 接口约定: _parse_output(text) → {"type": "action"|"final_answer"|"unknown", ...}
 
-    def _parse_output(self, text: str) -> Dict[str, Any]:
+    # ============ 输出解析（B 负责完善） ============
+
+    def _parse_output(self, text: str):
+        """解析 LLM 输出，识别 Thought / Action / Final Answer。
+
+        B 完善要点：
+        1. 优先提取 Action (JSON 工具调用) 并校验工具名
+        2. 再检查 Final Answer
+        3. 仅有 Thought 时返回 unknown 并附详细错误原因
+        4. 完全无格式时作为 final_answer 兜底
         """
-        解析 LLM 输出，识别 Thought / Action / Final Answer。
+        if not text or not text.strip():
+            return {"type": "unknown", "reason": "empty output"}
 
-        B 负责完善此解析器，需要处理:
-        - 正常的 Thought + Action 格式
-        - Thought + Final Answer 格式
-        - 各种边缘情况（JSON 格式错误、多行 Action、中英文混排等）
-        """
-        if not text:
-            return {"type": "unknown"}
+        # 1. 尝试提取 Action
+        action_result = self._extract_action(text)
+        if action_result:
+            return action_result
 
-        # 1. 检查是否有 Action（工具调用）
-        action_match = self._extract_action(text)
-        if action_match:
-            return {
-                "type": "action",
-                "tool_name": action_match[0],
-                "tool_args": action_match[1],
-                "raw": text,
-            }
-
-        # 2. 检查是否有 Final Answer
+        # 2. 检查 Final Answer
         final_match = re.search(
             r'Final\s*Answer\s*[:：]\s*([\s\S]*)',
-            text,
-            re.IGNORECASE,
+            text, re.IGNORECASE,
         )
         if final_match:
             return {
@@ -225,49 +224,119 @@ class Agent:
                 "raw": text,
             }
 
-        # 3. 如果两者都没有，但有 Thought，可能是 LLM 还没说完
-        if re.search(r'Thought\s*[:：]', text, re.IGNORECASE):
-            return {"type": "unknown", "reason": "只有 Thought，缺少 Action 或 Final Answer"}
+        # 3. 仅有 Thought，缺少 Action/Final Answer
+        thought_match = re.search(r'Thought\s*[:：]', text, re.IGNORECASE)
+        if thought_match:
+            after_thought = text[thought_match.end():].strip()
+            reason = (
+                "检测到 Thought 但缺少 Action 或 Final Answer，请补充。"
+                if after_thought else
+                "Thought 后无内容，请补充推理或工具调用。"
+            )
+            return {"type": "unknown", "reason": reason, "raw": text}
 
-        # 4. 完全没有格式 → 当成回答返回
+        # 4. 完全无格式，当作回答
         return {
             "type": "final_answer",
             "content": text.strip(),
             "raw": text,
         }
 
-    def _extract_action(self, text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
-        """
-        从 LLM 输出中提取 Action JSON。
+    def _extract_action(self, text: str):
+        """从 LLM 输出中提取 Action JSON 并校验。
 
-        B 负责完善，需要处理:
-        - JSON 被包裹在 ```json ... ``` 代码块中
-        - JSON 被包裹在 ``` ... ``` 中
-        - 纯 JSON 行
-        - JSON 格式错误时的容错处理
+        B 完善要点：
+        1. 大括号平衡计数匹配 JSON（支持嵌套）
+        2. 修复常见 LLM 错误：尾部逗号
+        3. 校验工具名是否已注册
         """
-        # 尝试匹配 JSON 代码块
-        json_patterns = [
-            r'```json\s*\n?(\{.*?\})\s*```',   # ```json { ... } ```
-            r'```\s*\n?(\{.*?\})\s*```',         # ``` { ... } ```
-            r'Action\s*[:：].*?(\{[^}]+\})',      # Action: { ... }
-        ]
+        json_str = None
 
-        for pattern in json_patterns:
-            m = re.search(pattern, text, re.DOTALL)
+        # 优先 ```json ... ``` 代码块
+        m = re.search(r'```json\s*\n?(.+?)\n?\s*```', text, re.DOTALL)
+        if m:
+            candidate = m.group(1).strip()
+            if candidate.startswith("{"):
+                json_str = self._balance_braces(candidate)
+
+        # 其次 ``` ... ``` 代码块
+        if json_str is None:
+            m = re.search(r'```\s*\n?(\{.+?)\n?\s*```', text, re.DOTALL)
             if m:
-                try:
-                    data = json.loads(m.group(1))
-                    name = data.get("name", "")
-                    args = data.get("args", {})
-                    if name:
-                        return (name, args)
-                except json.JSONDecodeError:
-                    continue
+                json_str = self._balance_braces(m.group(1).strip())
 
+        # 再尝试 Action: 后的直接 JSON
+        if json_str is None:
+            m = re.search(r'Action\s*[:：]\s*(\{.*)', text, re.IGNORECASE | re.DOTALL)
+            if m:
+                json_str = self._balance_braces(m.group(1).strip())
+
+        # 最后尝试文本中任何位置的 JSON 对象
+        if json_str is None:
+            json_str = self._balance_braces(text)
+
+        if json_str is None:
+            return None
+
+        # 尝试修复 + 解析
+        repaired = self._repair_json(json_str)
+        data = None
+        for candidate in (json_str, repaired):
+            try:
+                data = __import__("json").loads(candidate)
+                break
+            except __import__("json").JSONDecodeError:
+                continue
+
+        if data is None:
+            return None
+
+        tool_name = data.get("name", "")
+        tool_args = data.get("args", data.get("arguments", {}))
+
+        if not tool_name or not isinstance(tool_args, dict):
+            return None
+
+        # 校验工具名
+        available = set(self.tools.list_tools())
+        if tool_name not in available:
+            return {
+                "type": "unknown",
+                "reason": (
+                    f"工具 '{tool_name}' 未注册。"
+                    f"可用工具: {', '.join(sorted(available))}。"
+                ),
+                "raw": text,
+            }
+
+        return {
+            "type": "action",
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "raw": text,
+        }
+
+    def _balance_braces(self, text: str):
+        """大括号平衡计数提取完整 JSON 对象。"""
+        start = text.find("{")
+        if start == -1:
+            return None
+        depth = 0
+        for i in range(start, len(text)):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
         return None
 
-    # ============ 终止处理 ============
+    def _repair_json(self, json_str: str):
+        """修复常见 LLM JSON 错误：移除 } 和 ] 前的尾部逗号。"""
+        repaired = json_str
+        repaired = re.sub(r",\s*}", "}", repaired)
+        repaired = re.sub(r",\s*]", "]", repaired)
+        return repaired
 
     def _force_final_answer(self) -> str:
         """超过最大循环数时，强制 LLM 给出最终回答"""
